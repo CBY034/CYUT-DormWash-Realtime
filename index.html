@@ -748,7 +748,6 @@ function applyTheme(theme) {
   }
 }
 
-// 初始化主題：先讀取 LocalStorage 記憶，預設一律為淺色模式 (light)
 let currentTheme = localStorage.getItem(LS_THEME) || "light";
 applyTheme(currentTheme);
 
@@ -770,6 +769,8 @@ const firebaseConfig = {
   appId: "1:879787145129:web:240716111aac07283d36b8"
 };
 const FIREBASE_READY = firebaseConfig.apiKey !== "";
+// 若已申請 reCAPTCHA Enterprise Site Key，請填入下方變數（留空則自動跳過而不報錯）
+const RECAPTCHA_SITE_KEY = "";
 
 /* ---------- 2. 棟別設定與 GPS 地理圍欄 (250m) ---------- */
 const BUILDINGS = [
@@ -781,13 +782,13 @@ const BUILDINGS = [
   isTianWei: ["M", "N", "U", "T"].includes(code)
 }));
 
-// 朝陽科技大學 第二宿舍 GPS 座標與 250 公尺半徑限制
 const DORM2_LAT = 24.06024;
 const DORM2_LNG = 120.72632;
 const MAX_DISTANCE_METERS = 250;
 
 let isAtDorm = false;
 let userDistance = null;
+let currentAuthUid = null;
 
 const MACHINES = [
   {
@@ -825,7 +826,7 @@ const TIME_OPTIONS = {
 };
 const LS_BUILDING = "laundry_user_building";
 const LS_ROOM     = "laundry_user_room";
-const LS_LOC_PREF = "laundry_loc_pref"; // remember_allow | always | remember_deny
+const LS_LOC_PREF = "laundry_loc_pref";
 const LS_DEMO_DB  = "laundry_demo_db";
 
 /* ---------- 3. 伺服器時間與 GPS 兩階段偏好控制 ---------- */
@@ -836,7 +837,6 @@ let viewBuilding = userBuilding || "A1_building";
 
 function getNow() { return Date.now() + serverTimeOffset; }
 
-// Haversine 大圓距離計算公式 (公尺)
 function getDistanceFromLatLonInMeters(lat1, lon1, lat2, lon2) {
   const R = 6371000;
   const dLat = (lat2 - lat1) * Math.PI / 180;
@@ -861,7 +861,6 @@ function updateLocationUI(){
   }
 }
 
-// 實際調用系統原生 GPS 經緯度 API
 function executeGeolocationFetch(showToastMsg = true){
   const locBadge = document.getElementById("location-badge");
   if (locBadge) locBadge.textContent = "📍 定位中...";
@@ -884,7 +883,7 @@ function executeGeolocationFetch(showToastMsg = true){
         showToast(isAtDorm ? `定位成功：您已在二宿範圍內` : `非 250m 二宿範圍(約${userDistance}m)，開啟唯讀模式`);
       }
     },
-    (err) => {
+    () => {
       isAtDorm = false;
       userDistance = null;
       updateLocationUI();
@@ -894,24 +893,20 @@ function executeGeolocationFetch(showToastMsg = true){
   );
 }
 
-// 兩階段存取：根據使用者記錄的偏好進行檢查與自動彈窗
 function promptLocationPermission(forcePrompt = false){
   const pref = localStorage.getItem(LS_LOC_PREF);
 
-  // 若使用者點選過「記住允許」，且非手動強制點擊，頁面加載即自動靜默定位
   if (!forcePrompt && pref === "remember_allow") {
     executeGeolocationFetch(false);
     return;
   }
 
-  // 若使用者點選過「記住拒絕」，且非手動強制點擊，直接進入唯讀模式
   if (!forcePrompt && pref === "remember_deny") {
     isAtDorm = false;
     updateLocationUI();
     return;
   }
 
-  // 否則（包含 pref === 'always' 或第一次進入），剛開網頁即跳出選擇彈窗
   showLocationChoiceModal(forcePrompt);
 }
 
@@ -975,8 +970,10 @@ function updateStatus(isOnline){
 window.addEventListener("online", () => updateStatus(true));
 window.addEventListener("offline", () => updateStatus(false));
 
-/* ---------- 5. 後端連線適配器 (含 logs 日誌紀錄) ---------- */
-function emptyMachine(type){ return { type, status: "idle", startTime: 0, duration: 0, endTime: 0, room: "" }; }
+/* ---------- 5. 後端連線適配器 (含 Anonymous Auth、Transaction 與防呆) ---------- */
+function emptyMachine(type){
+  return { type, status: "idle", startTime: 0, duration: 0, endTime: 0, room: "", uid: "" };
+}
 
 function createDemoBackend(){
   const readAll = () => { try { return JSON.parse(localStorage.getItem(LS_DEMO_DB)) || {}; } catch { return {}; } };
@@ -989,10 +986,21 @@ function createDemoBackend(){
       window.addEventListener("demo-db-change", emit);
       emit();
     },
-    write(bId, mId, fields){
+    async write(bId, mId, fields){
       const all = readAll(); all[bId] = all[bId] || {};
-      all[bId][mId] = { ...(all[bId][mId] || emptyMachine(mId.startsWith("spin")?"spinner":mId.startsWith("dry")?"dryer":"washer")), ...fields };
+      const mType = mId.startsWith("spin") ? "spinner" : mId.startsWith("dry") ? "dryer" : "washer";
+      all[bId][mId] = { ...(all[bId][mId] || emptyMachine(mType)), ...fields };
       writeAll(all);
+    },
+    async transact(bId, mId, updater){
+      const all = readAll(); all[bId] = all[bId] || {};
+      const mType = mId.startsWith("spin") ? "spinner" : mId.startsWith("dry") ? "dryer" : "washer";
+      const current = all[bId][mId] || emptyMachine(mType);
+      const next = updater(current);
+      if (next === undefined) return { committed: false };
+      all[bId][mId] = next;
+      writeAll(all);
+      return { committed: true };
     },
     logUsage(){}
   };
@@ -1000,19 +1008,29 @@ function createDemoBackend(){
 
 async function createFirebaseBackend(){
   const { initializeApp } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js");
-  const { getDatabase, ref, onValue, update, push } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js");
-  const { initializeAppCheck, ReCaptchaEnterpriseProvider } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check.js");
+  const { getAuth, signInAnonymously, onAuthStateChanged } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js");
+  const { getDatabase, ref, onValue, update, push, runTransaction } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js");
 
   const app = initializeApp(firebaseConfig);
 
-  try {
-    initializeAppCheck(app, {
-      provider: new ReCaptchaEnterpriseProvider('YOUR_RECAPTCHA_ENTERPRISE_SITE_KEY'),
-      isTokenAutoRefreshEnabled: true
-    });
-  } catch (e) {
-    console.warn("App Check (Cloud Fraud Defense) 未設定 Site Key 或載入跳過", e);
+  if (RECAPTCHA_SITE_KEY) {
+    try {
+      const { initializeAppCheck, ReCaptchaEnterpriseProvider } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check.js");
+      initializeAppCheck(app, {
+        provider: new ReCaptchaEnterpriseProvider(RECAPTCHA_SITE_KEY),
+        isTokenAutoRefreshEnabled: true
+      });
+    } catch (e) {
+      console.warn("App Check 載入失敗", e);
+    }
   }
+
+  // 啟用匿名身份驗證，確保每個瀏覽器工作階段擁有獨立可驗證的 auth.uid
+  const auth = getAuth(app);
+  onAuthStateChanged(auth, (user) => {
+    currentAuthUid = user ? user.uid : null;
+  });
+  await signInAnonymously(auth);
 
   const db = getDatabase(app);
   
@@ -1026,11 +1044,18 @@ async function createFirebaseBackend(){
       if (unsubscribe) unsubscribe();
       unsubscribe = onValue(ref(db, bId), (snap) => cb(snap.val()));
     },
-    write(bId, mId, fields){ update(ref(db, `${bId}/${mId}`), fields); },
+    async write(bId, mId, fields){
+      await update(ref(db, `${bId}/${mId}`), fields);
+    },
+    async transact(bId, mId, updater){
+      return await runTransaction(ref(db, `${bId}/${mId}`), updater);
+    },
     logUsage(bId, mId, room, durationSec){
+      if (!currentAuthUid) return;
       const logRef = ref(db, "logs");
       const now = new Date(getNow());
       push(logRef, {
+        uid: currentAuthUid,
         building: bId,
         room: room,
         machine: mId,
@@ -1061,7 +1086,6 @@ const sheetSubtitle = document.getElementById("sheet-subtitle");
 const sheetActions = document.getElementById("sheet-actions");
 const toast = document.getElementById("toast");
 
-// 置中通用 Modal 彈窗
 const alertOverlay = document.getElementById("custom-alert-overlay");
 const alertModal   = document.getElementById("custom-alert-modal");
 const alertTitle   = document.getElementById("custom-alert-title");
@@ -1095,7 +1119,6 @@ function closeSheet(){
 }
 sheetOverlay.addEventListener("click", closeSheet);
 
-// 左下角驚嘆號按鈕事件：觸發網頁資訊與意見回報彈窗
 document.getElementById("info-fab-btn").onclick = () => {
   showAlertModal(
     "關於「洗好沒」",
@@ -1136,10 +1159,17 @@ for (const m of MACHINES){
   cardEls[m.id] = { card, meta: m };
 }
 
-/* ---------- 8. 渲染介面 ---------- */
+/* ---------- 8. 渲染介面（全面防範 DOM XSS） ---------- */
 function fmtRemaining(ms){
   const s = Math.max(0, Math.ceil(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function createRoomBadge(roomText, statusClass){
+  const span = document.createElement("span");
+  span.className = `room-badge ${statusClass}`;
+  span.textContent = roomText; // 使用 textContent 阻斷任何 HTML/JS 注入
+  return span;
 }
 
 function render(){
@@ -1150,14 +1180,13 @@ function render(){
     const body = document.getElementById(`body-${m.id}`);
     const footer = document.getElementById(`footer-${m.id}`);
     
-    // 計算前端動態狀態
     let currentStatus = d.status;
     if (d.status === "running" && now >= d.endTime) {
       currentStatus = "finished";
     }
     card.dataset.status = currentStatus;
 
-    const displayRoom = d.room || "未標示房號";
+    const displayRoom = (typeof d.room === "string" && d.room.trim()) ? d.room.trim() : "未標示房號";
 
     if (currentStatus === "running"){
       const totalMs = (d.duration || 1) * 1000;
@@ -1174,17 +1203,17 @@ function render(){
           </svg>
           <div class="time-display">${fmtRemaining(remainMs)}</div>
         </div>
-        <span class="room-badge running">${displayRoom}</span>
       `;
+      body.appendChild(createRoomBadge(displayRoom, "running"));
       footer.textContent = `${displayRoom} 運轉中`;
     } else if (currentStatus === "finished"){
       body.innerHTML = `
         <div class="status-box">
           <svg class="status-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
           <div class="status-label">已洗完</div>
-          <span class="room-badge finished">${displayRoom}</span>
         </div>
       `;
+      body.querySelector(".status-box").appendChild(createRoomBadge(displayRoom, "finished"));
       footer.textContent = `${displayRoom} 待清空`;
     } else {
       body.innerHTML = `
@@ -1198,13 +1227,12 @@ function render(){
   }
 }
 
-/* ---------- 9. 彈窗與雙重權限校驗（戶別一致 + GPS 250m二宿範圍） ---------- */
+/* ---------- 9. 彈窗與雙重權限校驗 ---------- */
 function openSheetFor(m){
   const d = machinesData[m.id] || emptyMachine(m.type);
   sheetTitle.textContent = `${m.label} (${m.typeLabel})`;
   sheetActions.innerHTML = "";
 
-  // 必須同時滿足「定位在 250m 二宿範圍內」與「查看戶別等於登記戶別」才開放控制權
   const canControl = (viewBuilding === userBuilding) && isAtDorm;
   
   const now = getNow();
@@ -1215,6 +1243,7 @@ function openSheetFor(m){
 
   const userCodeStr = userBuilding ? userBuilding.replace('_building','') + '戶' : '';
   const viewCodeStr = viewBuilding ? viewBuilding.replace('_building','') + '戶' : '';
+  const safeRoomLabel = (typeof d.room === "string" && d.room.trim()) ? d.room.trim() : "未知";
 
   if (!isAtDorm) {
     const distText = userDistance !== null ? ` (距離約 ${userDistance} 公尺)` : "";
@@ -1224,9 +1253,9 @@ function openSheetFor(m){
   } else if (currentStatus === "idle"){
     sheetSubtitle.textContent = `將以 ${userRoom} 房號啟動機台：`;
   } else if (currentStatus === "running"){
-    sheetSubtitle.textContent = `${d.room || '未知'} 使用中，剩餘 ${fmtRemaining(d.endTime - getNow())}`;
+    sheetSubtitle.textContent = `${safeRoomLabel} 使用中，剩餘 ${fmtRemaining(d.endTime - getNow())}`;
   } else if (currentStatus === "finished"){
-    sheetSubtitle.textContent = `${d.room || '未知'} 衣服已洗完，請確認取回：`;
+    sheetSubtitle.textContent = `${safeRoomLabel} 衣服已洗完，請確認取回：`;
   }
 
   if (currentStatus === "idle"){
@@ -1235,10 +1264,9 @@ function openSheetFor(m){
       btn.className = "btn-action btn-primary";
       btn.disabled = !canControl;
       btn.innerHTML = `<span>${opt.label}</span><span>${opt.minutes} 分鐘</span>`;
-      btn.onclick = () => {
-        startMachine(m.id, opt.minutes * 60);
+      btn.onclick = async () => {
         closeSheet();
-        showToast(`${userRoom} 已啟動 ${m.label} (${opt.minutes}分)`);
+        await startMachine(m, opt.minutes * 60);
       };
       sheetActions.appendChild(btn);
     }
@@ -1248,7 +1276,10 @@ function openSheetFor(m){
       addBtn.className = "btn-action btn-primary";
       addBtn.disabled = !canControl;
       addBtn.innerHTML = `<span>投入 5 元累加時間</span><span>+3 分鐘</span>`;
-      addBtn.onclick = () => { addSpinTime(m.id); closeSheet(); };
+      addBtn.onclick = async () => {
+        closeSheet();
+        await addSpinTime(m.id);
+      };
       sheetActions.appendChild(addBtn);
     }
 
@@ -1256,8 +1287,8 @@ function openSheetFor(m){
     resetBtn.className = "btn-action btn-danger";
     resetBtn.disabled = !canControl;
     resetBtn.innerHTML = `<span>現場空機？強制重置釋出</span>`;
-    resetBtn.onclick = () => {
-      writeMachine(m.id, { status: "idle", startTime: 0, duration: 0, endTime: 0, room: "" });
+    resetBtn.onclick = async () => {
+      await writeMachine(m.id, { status: "idle", startTime: 0, duration: 0, endTime: 0, room: "", uid: "" });
       closeSheet();
       showToast(`${m.label} 已重置歸還空閒`);
     };
@@ -1267,8 +1298,8 @@ function openSheetFor(m){
     clearBtn.className = "btn-action btn-warning";
     clearBtn.disabled = !canControl;
     clearBtn.innerHTML = `<span>已取走衣物，釋出機台</span>`;
-    clearBtn.onclick = () => {
-      writeMachine(m.id, { status: "idle", startTime: 0, duration: 0, endTime: 0, room: "" });
+    clearBtn.onclick = async () => {
+      await writeMachine(m.id, { status: "idle", startTime: 0, duration: 0, endTime: 0, room: "", uid: "" });
       closeSheet();
       showToast(`${m.label} 已釋出為空閒`);
     };
@@ -1285,32 +1316,72 @@ function openSheetFor(m){
   sheet.classList.add("active");
 }
 
-/* ---------- 10. 資料寫入與倒數計時 ---------- */
-function writeMachine(mId, fields){ backend.write(viewBuilding, mId, fields); }
-
-function startMachine(mId, seconds){
-  const now = getNow();
-  writeMachine(mId, {
-    status: "running",
-    startTime: now,
-    duration: seconds,
-    endTime: now + seconds * 1000,
-    room: userRoom || "未登記"
-  });
-
-  // 同步寫入一筆使用歷史紀錄至 logs 節點
-  if (backend.logUsage) {
-    backend.logUsage(viewBuilding, mId, userRoom || "未登記", seconds);
+/* ---------- 10. 資料寫入（Transaction 原子防搶佔）與倒數計時 ---------- */
+async function writeMachine(mId, fields){
+  try {
+    await backend.write(viewBuilding, mId, fields);
+  } catch (e) {
+    console.error("寫入失敗", e);
+    showToast("操作失敗，請確認權限或網路狀態");
   }
 }
 
-function addSpinTime(mId){
-  const d = machinesData[mId]; if (!d) return;
-  writeMachine(mId, {
-    duration: (d.duration || 0) + 180,
-    endTime: (d.endTime || getNow()) + 180000
-  });
-  showToast("已累加 3 分鐘");
+async function startMachine(machineMeta, seconds){
+  const now = getNow();
+  const roomStr = userRoom || "未登記";
+
+  try {
+    const res = await backend.transact(viewBuilding, machineMeta.id, (current) => {
+      // 若機台目前仍在運轉中且尚未到期，中止交易防止覆蓋他人進度
+      if (current && current.status === "running" && now < current.endTime) {
+        return;
+      }
+      return {
+        type: machineMeta.type,
+        status: "running",
+        startTime: now,
+        duration: seconds,
+        endTime: now + seconds * 1000,
+        room: roomStr,
+        uid: currentAuthUid || ""
+      };
+    });
+
+    if (res && res.committed) {
+      showToast(`${roomStr} 已啟動 ${machineMeta.label} (${Math.round(seconds / 60)}分)`);
+      if (backend.logUsage) {
+        backend.logUsage(viewBuilding, machineMeta.id, roomStr, seconds);
+      }
+    } else {
+      showToast(`${machineMeta.label} 已被其他住戶搶先啟動！`);
+    }
+  } catch (e) {
+    console.error("啟動失敗", e);
+    showToast("啟動失敗，請確認連線與權限");
+  }
+}
+
+async function addSpinTime(mId){
+  const now = getNow();
+  try {
+    const res = await backend.transact(viewBuilding, mId, (current) => {
+      if (!current || current.status !== "running") return;
+      const baseEnd = Math.max(now, current.endTime || now);
+      return {
+        ...current,
+        duration: (current.duration || 0) + 180,
+        endTime: baseEnd + 180000
+      };
+    });
+    if (res && res.committed) {
+      showToast("已累加 3 分鐘");
+    } else {
+      showToast("機台已停止，無法累加時間");
+    }
+  } catch (e) {
+    console.error("加時失敗", e);
+    showToast("操作失敗，請確認連線與權限");
+  }
 }
 
 setInterval(() => {
@@ -1345,7 +1416,6 @@ function renderBuildingSelectBtns(){
   const dorm2List = BUILDINGS.filter(b => !b.isTianWei);
   const tianweiList = BUILDINGS.filter(b => b.isTianWei);
 
-  // 第二宿舍區塊
   const gLabel = document.createElement("div");
   gLabel.className = "building-category-label";
   gLabel.textContent = "第二宿舍";
@@ -1365,7 +1435,6 @@ function renderBuildingSelectBtns(){
   }
   bSelectContainer.appendChild(gGrid);
 
-  // 天威智生活區塊
   const twLabel = document.createElement("div");
   twLabel.className = "building-category-label";
   twLabel.textContent = "天威智生活";
@@ -1388,7 +1457,6 @@ function renderBuildingSelectBtns(){
   const currB = BUILDINGS.find(b=>b.id===tempSelectedBuilding);
   prefixBadge.textContent = `${currB ? currB.code : 'A'} 棟`;
 
-  // 動態切換房號輸入欄位提示與驗證長度
   const roomLabel = document.getElementById("room-input-label");
   const roomInput = document.getElementById("room-input");
   if (currB && currB.isTianWei) {
@@ -1406,14 +1474,12 @@ function renderBuildingSelectBtns(){
   }
 }
 
-// 驗證與解析房號（動態判定是否為天威智生活）
 function validateAndParseRoom(rawInput, selectedBId){
   let val = rawInput.trim();
   const currB = BUILDINGS.find(b => b.id === selectedBId);
   const isTianWei = currB ? currB.isTianWei : false;
 
   if (isTianWei) {
-    // 天威智生活 (M, N, U, T)：僅 3~4 位數字房號，無床號 (-1 / -2)
     const isValid = /^[1-2][1-5][1-6]$/.test(val) || /^\d{3,4}$/.test(val);
     if (!isValid) return null;
 
@@ -1424,7 +1490,6 @@ function validateAndParseRoom(rawInput, selectedBId){
       fullRoomStr: `${bCode}${val}`
     };
   } else {
-    // 第二宿舍：需包含床號 (例: 111-1)
     if (/^[1-2][1-5][1-6][1-2]$/.test(val)) {
       val = `${val.slice(0, 3)}-${val.slice(3)}`;
       document.getElementById("room-input").value = val;
@@ -1483,7 +1548,6 @@ document.getElementById("switch-building-btn").onclick = () => {
   document.getElementById("profile-screen").hidden = false;
 };
 
-// 系統初始化：加載 UI 並立即啟動定位通知流程
 renderBuildingSelectBtns();
 updateLocationUI();
 
@@ -1494,7 +1558,6 @@ if (userBuilding && userRoom) {
   document.getElementById("profile-screen").hidden = false;
 }
 
-// 剛進入網頁即跳出定位與通知提示彈窗
 promptLocationPermission(false);
 </script>
 </body>
